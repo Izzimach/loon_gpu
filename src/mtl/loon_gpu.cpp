@@ -1036,7 +1036,7 @@ CommandBuffer queue_start_command_recording(Queue q) {
     return buffer;
 }
 
-void queue_submit(Queue                     q,
+SubmitStatus queue_submit_checked(Queue                     q,
                   Span<const CommandBuffer> command_buffers,
                   Span<const SemaphoreInfo> wait_semaphores,
                   Span<const SemaphoreInfo> signal_semaphores) {
@@ -1070,11 +1070,18 @@ void queue_submit(Queue                     q,
         q->command_queue->signalEvent(event.get(), s.value);
     }
 
+    ++q->timeline_value;
     q->command_queue->signalEvent(q->callback_event.get(), q->timeline_value);
     q->command_superpool.on_queue_submit(q->timeline_value, q->callback_event->signaledValue());
-    ++q->timeline_value;
 
     if (signal_drawable) { q->command_queue->signalDrawable(d->surface.current_drawable.get()); }
+    return SubmitStatus::Success;
+}
+
+void queue_submit(Queue q, Span<const CommandBuffer> command_buffers,
+                  Span<const SemaphoreInfo> wait_semaphores,
+                  Span<const SemaphoreInfo> signal_semaphores) {
+    (void)queue_submit_checked(q, command_buffers, wait_semaphores, signal_semaphores);
 }
 
 void queue_cancel(Queue q, Span<const Handle<CommandBuffer>> command_buffers) {

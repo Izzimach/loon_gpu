@@ -2604,7 +2604,7 @@ void cmd_finalize(CommandBuffer cmd) {
     release_command_pool(q, cmd->pool);
 }
 
-void queue_submit(Queue                     q,
+SubmitStatus queue_submit_checked(Queue                     q,
                   Span<const CommandBuffer> command_buffers,
                   Span<const SemaphoreInfo> wait_semaphores,
                   Span<const SemaphoreInfo> signal_semaphores) {
@@ -2789,13 +2789,27 @@ void queue_submit(Queue                     q,
         .pSignalSemaphoreInfos    = signal_info.data(),
     };
 
-    d->api.vkQueueSubmit2(q->queue, 1, &submit_info, VK_NULL_HANDLE);
+    VkResult result = d->api.vkQueueSubmit2(q->queue, 1, &submit_info, VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) {
+        // The timeline value was reserved above but was not submitted.
+        --q->timeline_value;
+        log_vk_impl(d, result, "gpu::queue_submit: Error in vkQueueSubmit2"_sv, __LINE__,
+                    LOON_MAKE_SV(__FILE__));
+        return result == VK_ERROR_DEVICE_LOST ? SubmitStatus::DeviceLost : SubmitStatus::Error;
+    }
 
     uint64_t completed_value = 0;
     d->api.vkGetSemaphoreCounterValue(d->device,
                                       d->semaphore_pool[q->timeline].vk_semaphore,
                                       &completed_value);
     q->command_superpool.on_queue_submit(q->timeline_value, completed_value);
+    return SubmitStatus::Success;
+}
+
+void queue_submit(Queue q, Span<const CommandBuffer> command_buffers,
+                  Span<const SemaphoreInfo> wait_semaphores,
+                  Span<const SemaphoreInfo> signal_semaphores) {
+    (void)queue_submit_checked(q, command_buffers, wait_semaphores, signal_semaphores);
 }
 
 void queue_cancel(Queue q, Span<const Handle<CommandBuffer>> command_buffers) {

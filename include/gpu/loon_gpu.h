@@ -1233,6 +1233,18 @@ Queue get_queue(Device d, QueueType type = QueueType::Default);
  */
 CommandBuffer queue_start_command_recording(Queue q);
 
+/// Result of submitting work to the queue. Metal can only report immediate submission status.
+enum class SubmitStatus : uint8_t { Success, DeviceLost, Error };
+
+/**
+ * @brief Submit work and report immediate submission failures.
+ * A successful result does not guarantee that GPU execution will succeed.
+ */
+SubmitStatus queue_submit_checked(Queue                     q,
+                                  Span<const CommandBuffer> command_buffers,
+                                  Span<const SemaphoreInfo> wait_semaphores   = {},
+                                  Span<const SemaphoreInfo> signal_semaphores = {});
+
 /**
  * @brief Submit a set of command buffers to the queue, synchronized with provided semaphores.
  *
