@@ -385,7 +385,7 @@ Backend device_backend() {
     return Backend::Metal;
 }
 
-void device_wait_for_idle(Device d) {
+GpuStatus device_wait_for_idle_checked(Device d) {
     // NOTE: If work is being submitted concurrently, this won't behave correctly - it technically
     // only waits until any currently submitted work is done.
     auto& q = d->queue;
@@ -393,6 +393,11 @@ void device_wait_for_idle(Device d) {
         q.command_queue->signalEvent(q.callback_event.get(), ++q.timeline_value);
         q.callback_event->waitUntilSignaledValue(q.timeline_value, UINT64_MAX);
     }
+    return GpuStatus::Success;
+}
+
+void device_wait_for_idle(Device d) {
+    (void)device_wait_for_idle_checked(d);
 }
 
 // MARK: Surface functions
@@ -937,8 +942,13 @@ Handle<Semaphore> create_semaphore(Device d, uint64_t initValue) {
     });
 }
 
-void wait_semaphore(Device d, Handle<Semaphore> sema, uint64_t value) {
+GpuStatus wait_semaphore_checked(Device d, Handle<Semaphore> sema, uint64_t value) {
     d->semaphore_pool[sema].event->waitUntilSignaledValue(value, UINT64_MAX);
+    return GpuStatus::Success;
+}
+
+void wait_semaphore(Device d, Handle<Semaphore> sema, uint64_t value) {
+    (void)wait_semaphore_checked(d, sema, value);
 }
 
 void free(Device d, Handle<Semaphore> sema) {
@@ -1094,7 +1104,7 @@ void queue_on_submitted_work_completed(Queue q, Function<void>&& fn) {
         QueueImpl::Event{.completed_time = q->timeline_value, .callback = std::move(fn)});
 }
 
-void queue_process_events(Queue q) {
+GpuStatus queue_process_events_checked(Queue q) {
     uint64_t current_time = q->callback_event->signaledValue();
     uint32_t i            = 0;
     while (i < q->pending_events.size() && q->pending_events[i].completed_time <= current_time) {
@@ -1104,6 +1114,11 @@ void queue_process_events(Queue q) {
     if (i != 0) {
         q->pending_events.erase(q->pending_events.begin(), q->pending_events.begin() + i);
     }
+    return GpuStatus::Success;
+}
+
+void queue_process_events(Queue q) {
+    (void)queue_process_events_checked(q);
 }
 
 // MARK: CommandBuffer

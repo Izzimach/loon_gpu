@@ -531,6 +531,9 @@ static PhysicalDeviceInfo select_physical_device(VkInstance    instance,
         }
     }
 
+    if (!best_device_info.device && best_device_info.result == VK_SUCCESS) {
+        best_device_info.result = VK_ERROR_INITIALIZATION_FAILED;
+    }
     return best_device_info;
 }
 
@@ -905,7 +908,8 @@ static FeaturesAndExtensions get_supported_features(
 
 static LogicalDeviceCreateResult create_logical_device(
     Arena                     arena,
-    const PhysicalDeviceInfo& physical_device_info) {
+    const PhysicalDeviceInfo& physical_device_info,
+    const DeviceDesc&         desc) {
     float                         queue_priority = 1.0f;
     Span<VkDeviceQueueCreateInfo> queue_create_infos;
     queue_create_infos = concat(&arena,
@@ -991,6 +995,47 @@ static LogicalDeviceCreateResult create_logical_device(
             },
     };
 
+    // Query a separate chain: the requested feature chain must remain intact for vkCreateDevice.
+    VkPhysicalDeviceVulkan13Features supported13{};
+    supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceVulkan12Features supported12{};
+    supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    supported12.pNext = &supported13;
+    VkPhysicalDeviceVulkan11Features supported11{};
+    supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    supported11.pNext = &supported12;
+    VkPhysicalDeviceFeatures2 supported{};
+    supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported.pNext = &supported11;
+    vkGetPhysicalDeviceFeatures2(physical_device_info.device, &supported);
+    auto diagnostic = [&](const char* message) {
+        if (desc.log_callback) {
+            desc.log_callback(LogLevel::Error, Span<const char>(message, strlen(message)),
+                              __LINE__, LOON_MAKE_SV(__FILE__), desc.log_userdata);
+        }
+    };
+#define LOON_CHECK_FEATURE(requested, available, name) \
+    if ((requested).name && !(available).name) { diagnostic("Missing Vulkan feature: " #name); }
+    LOON_CHECK_FEATURE(device_features.features, supported.features, samplerAnisotropy);
+    LOON_CHECK_FEATURE(device_features.features, supported.features, shaderInt16);
+    LOON_CHECK_FEATURE(vulkan_11_features, supported11, shaderDrawParameters);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, timelineSemaphore);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, bufferDeviceAddress);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorIndexing);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, shaderInt8);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, shaderFloat16);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, storagePushConstant8);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, scalarBlockLayout);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, runtimeDescriptorArray);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorBindingSampledImageUpdateAfterBind);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorBindingStorageImageUpdateAfterBind);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorBindingPartiallyBound);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorBindingUpdateUnusedWhilePending);
+    LOON_CHECK_FEATURE(vulkan_12_features, supported12, descriptorBindingVariableDescriptorCount);
+    LOON_CHECK_FEATURE(vulkan_13_features, supported13, dynamicRendering);
+    LOON_CHECK_FEATURE(vulkan_13_features, supported13, synchronization2);
+#undef LOON_CHECK_FEATURE
+
     auto feature_info = get_supported_features(physical_device_info.supported_extensions, &arena);
 
     VkDeviceCreateInfo create_info{
@@ -1008,6 +1053,11 @@ static LogicalDeviceCreateResult create_logical_device(
 
     VkDevice device = VK_NULL_HANDLE;
     VkResult result = vkCreateDevice(physical_device_info.device, &create_info, nullptr, &device);
+    if (result != VK_SUCCESS) {
+        char message[128];
+        snprintf(message, sizeof(message), "vkCreateDevice failed (VkResult %d)", int(result));
+        diagnostic(message);
+    }
 
     return {
         .result         = result,
@@ -1017,6 +1067,13 @@ static LogicalDeviceCreateResult create_logical_device(
 }
 
 Device create_device(const DeviceDesc& desc) {
+    auto report_failure = [&](const char* step, VkResult result) {
+        if (!desc.log_callback) { return; }
+        char message[160];
+        snprintf(message, sizeof(message), "%s failed (VkResult %d)", step, int(result));
+        desc.log_callback(LogLevel::Error, Span<const char>(message, strlen(message)), __LINE__,
+                          LOON_MAKE_SV(__FILE__), desc.log_userdata);
+    };
     Allocator alloc =
         desc.alloc_callback ? Allocator(desc.alloc_callback, desc.alloc_userdata) : Allocator();
 
@@ -1028,12 +1085,14 @@ Device create_device(const DeviceDesc& desc) {
     Arena init_arena(arena_blk.ptr, arena_blk.len, desc.log_callback, desc.log_userdata);
 
     auto [result, instance] = create_instance();
+    if (result != VK_SUCCESS) { report_failure("Vulkan instance creation", result); }
 
     VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
     if (result == VK_SUCCESS) {
         auto s     = create_surface(instance, desc);
         result     = s.result;
         vk_surface = s.surface;
+        if (result != VK_SUCCESS) { report_failure("Vulkan surface creation", result); }
     }
 
     PhysicalDeviceInfo physical_device_info{};
@@ -1042,12 +1101,15 @@ Device create_device(const DeviceDesc& desc) {
             select_physical_device(instance, vk_surface, desc.gpu_preference, alloc, init_arena);
         result               = p.result;
         physical_device_info = std::move(p);
+        if (result != VK_SUCCESS || !physical_device_info.device) {
+            report_failure("Vulkan physical device selection", result);
+        }
     }
 
     VkDevice       logical_device = VK_NULL_HANDLE;
     DeviceFeatures features{};
     if (result == VK_SUCCESS) {
-        auto l         = create_logical_device(init_arena, physical_device_info);
+        auto l         = create_logical_device(init_arena, physical_device_info, desc);
         result         = l.result;
         logical_device = l.logical_device;
         features       = l.features;
@@ -1063,6 +1125,7 @@ Device create_device(const DeviceDesc& desc) {
             create_vma_allocator(instance, physical_device_info.device, logical_device);
         result = vma_result.result;
         vma    = vma_result.allocator;
+        if (result != VK_SUCCESS) { report_failure("VMA allocator creation", result); }
     }
 
     VkDescriptorSetLayout default_descriptor_layout;
@@ -1080,6 +1143,7 @@ Device create_device(const DeviceDesc& desc) {
                   default_compute_layout != nullptr)
                      ? VK_SUCCESS
                      : VK_ERROR_INITIALIZATION_FAILED;
+        if (result != VK_SUCCESS) { report_failure("Vulkan pipeline layout creation", result); }
     }
 
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
@@ -1110,12 +1174,14 @@ Device create_device(const DeviceDesc& desc) {
         };
 
         result = api.vkCreateDescriptorPool(logical_device, &pool_info, nullptr, &descriptor_pool);
+        if (result != VK_SUCCESS) { report_failure("vkCreateDescriptorPool", result); }
     }
 
     MemoryRequirements memory_requirements{};
     if (result == VK_SUCCESS) {
         memory_requirements = get_memory_requirements(api, logical_device);
         result              = memory_requirements.result;
+        if (result != VK_SUCCESS) { report_failure("Vulkan memory requirements probe", result); }
     }
 
     if (result != VK_SUCCESS) {
@@ -1273,10 +1339,16 @@ Backend device_backend() {
     return Backend::Vulkan;
 }
 
+GpuStatus device_wait_for_idle_checked(Device d) {
+    VkResult result = d->api.vkDeviceWaitIdle(d->device);
+    if (result == VK_SUCCESS) { return GpuStatus::Success; }
+    log_vk_impl(d, result, "gpu::device_wait_for_idle: Error in vkDeviceWaitIdle"_sv,
+                __LINE__, LOON_MAKE_SV(__FILE__));
+    return result == VK_ERROR_DEVICE_LOST ? GpuStatus::DeviceLost : GpuStatus::Error;
+}
+
 void device_wait_for_idle(Device d) {
-    LOON_CHK(d,
-             d->api.vkDeviceWaitIdle(d->device),
-             "gpu::device_wait_for_idle: Failed in call to vkDeviceWaitIdle");
+    (void)device_wait_for_idle_checked(d);
 }
 
 // MARK: Surface
@@ -2006,6 +2078,17 @@ Sampler add_sampler_to_heap(Device d, Handle<TextureHeap> heap, const SamplerDes
 }
 
 void free(Device d, Handle<Texture> t) {
+    // A texture may be freed before its first submission (including after a retry).
+    mutex_lock(&d->texture_initialization_lock);
+    auto& pending = d->uninitialized_textures;
+    for (auto it = pending.begin(); it != pending.end();) {
+        if (it->h == t.h) {
+            pending.erase(it, it + 1);
+        } else {
+            ++it;
+        }
+    }
+    mutex_unlock(&d->texture_initialization_lock);
     d->texture_pool.erase(t);
 }
 
@@ -2471,7 +2554,7 @@ Handle<Semaphore> create_semaphore(Device d, uint64_t init_value) {
     return d->semaphore_pool.emplace({.vk_semaphore = s});
 }
 
-void wait_semaphore(Device d, Handle<Semaphore> sema, uint64_t value) {
+GpuStatus wait_semaphore_checked(Device d, Handle<Semaphore> sema, uint64_t value) {
     VkSemaphore         s = d->semaphore_pool[sema].vk_semaphore;
     VkSemaphoreWaitInfo wait_info{
         .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -2481,9 +2564,15 @@ void wait_semaphore(Device d, Handle<Semaphore> sema, uint64_t value) {
         .pSemaphores    = &s,
         .pValues        = &value,
     };
-    LOON_CHK(d,
-             d->api.vkWaitSemaphores(d->device, &wait_info, UINT64_MAX),
-             "gpu::wait_semaphore: Error in vkWaitSemaphores");
+    VkResult result = d->api.vkWaitSemaphores(d->device, &wait_info, UINT64_MAX);
+    if (result == VK_SUCCESS) { return GpuStatus::Success; }
+    log_vk_impl(d, result, "gpu::wait_semaphore: Error in vkWaitSemaphores"_sv,
+                __LINE__, LOON_MAKE_SV(__FILE__));
+    return result == VK_ERROR_DEVICE_LOST ? GpuStatus::DeviceLost : GpuStatus::Error;
+}
+
+void wait_semaphore(Device d, Handle<Semaphore> sema, uint64_t value) {
+    (void)wait_semaphore_checked(d, sema, value);
 }
 
 void free(Device d, Handle<Semaphore> sema) {
@@ -2621,8 +2710,18 @@ SubmitStatus queue_submit_checked(Queue                     q,
     swap(d->uninitialized_textures, texture_list);
     mutex_unlock(&d->texture_initialization_lock);
 
+    auto restore_texture_initializations = [&]() {
+        mutex_lock(&d->texture_initialization_lock);
+        for (auto tex : texture_list) { d->uninitialized_textures.push_back(tex); }
+        mutex_unlock(&d->texture_initialization_lock);
+    };
+
     if (texture_list.size() > 0) {
         CommandBuffer               cmd = queue_start_command_recording(q);
+        if (!cmd) {
+            restore_texture_initializations();
+            return GpuStatus::Error;
+        }
         Span<VkImageMemoryBarrier2> image_barriers;
         for (auto tex : texture_list) {
             auto image     = d->texture_pool[tex];
@@ -2793,15 +2892,26 @@ SubmitStatus queue_submit_checked(Queue                     q,
     if (result != VK_SUCCESS) {
         // The timeline value was reserved above but was not submitted.
         --q->timeline_value;
+        // The initialization barriers were not submitted either. Preserve any textures
+        // created while we prepared this submission and retry these on a later submit.
+        if (result != VK_ERROR_DEVICE_LOST && !texture_list.is_empty()) {
+            restore_texture_initializations();
+        }
         log_vk_impl(d, result, "gpu::queue_submit: Error in vkQueueSubmit2"_sv, __LINE__,
                     LOON_MAKE_SV(__FILE__));
         return result == VK_ERROR_DEVICE_LOST ? SubmitStatus::DeviceLost : SubmitStatus::Error;
     }
 
     uint64_t completed_value = 0;
-    d->api.vkGetSemaphoreCounterValue(d->device,
-                                      d->semaphore_pool[q->timeline].vk_semaphore,
-                                      &completed_value);
+    VkResult query_result = d->api.vkGetSemaphoreCounterValue(
+        d->device, d->semaphore_pool[q->timeline].vk_semaphore, &completed_value);
+    if (query_result != VK_SUCCESS) {
+        // Submission already succeeded. Do not report it as rejected or roll back
+        // its timeline; conservatively treat no work as completed for pool reuse.
+        log_vk_impl(d, query_result, "gpu::queue_submit: Error querying completion"_sv,
+                    __LINE__, LOON_MAKE_SV(__FILE__));
+        completed_value = 0;
+    }
     q->command_superpool.on_queue_submit(q->timeline_value, completed_value);
     return SubmitStatus::Success;
 }
@@ -2822,14 +2932,16 @@ void queue_on_submitted_work_completed(Queue q, Function<void>&& fn) {
         QueueImpl::Event{.completed_time = q->timeline_value, .callback = std::move(fn)});
 }
 
-void queue_process_events(Queue q) {
+GpuStatus queue_process_events_checked(Queue q) {
     auto     d            = q->device;
     uint64_t current_time = 0;
-    LOON_CHK(d,
-             d->api.vkGetSemaphoreCounterValue(d->device,
-                                               d->semaphore_pool[q->timeline].vk_semaphore,
-                                               &current_time),
-             "gpu::queue_process_events: Error in vkGetSemaphoreCounterValue");
+    VkResult result = d->api.vkGetSemaphoreCounterValue(
+        d->device, d->semaphore_pool[q->timeline].vk_semaphore, &current_time);
+    if (result != VK_SUCCESS) {
+        log_vk_impl(d, result, "gpu::queue_process_events: Error in vkGetSemaphoreCounterValue"_sv,
+                    __LINE__, LOON_MAKE_SV(__FILE__));
+        return result == VK_ERROR_DEVICE_LOST ? GpuStatus::DeviceLost : GpuStatus::Error;
+    }
     uint32_t i = 0;
     while (i < q->pending_events.size() && q->pending_events[i].completed_time <= current_time) {
         q->pending_events[i].callback();
@@ -2838,6 +2950,11 @@ void queue_process_events(Queue q) {
     if (i != 0) {
         q->pending_events.erase(q->pending_events.begin(), q->pending_events.begin() + i);
     }
+    return GpuStatus::Success;
+}
+
+void queue_process_events(Queue q) {
+    (void)queue_process_events_checked(q);
 }
 
 // MARK: Commmand Buffer

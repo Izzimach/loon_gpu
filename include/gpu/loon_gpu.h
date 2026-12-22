@@ -1233,14 +1233,20 @@ Queue get_queue(Device d, QueueType type = QueueType::Default);
  */
 CommandBuffer queue_start_command_recording(Queue q);
 
-/// Result of submitting work to the queue. Metal can only report immediate submission status.
-enum class SubmitStatus : uint8_t { Success, DeviceLost, Error };
+/// Result of a GPU operation. Metal can only report immediate submission status.
+enum class GpuStatus : uint8_t { Success, DeviceLost, Error };
+using SubmitStatus = GpuStatus;  // Compatibility with the original checked submission API.
+
+/// Wait for submitted device work and report errors.
+GpuStatus device_wait_for_idle_checked(Device d);
+/// Wait for a semaphore value and report errors.
+GpuStatus wait_semaphore_checked(Device d, Handle<Semaphore> sema, uint64_t value);
 
 /**
  * @brief Submit work and report immediate submission failures.
  * A successful result does not guarantee that GPU execution will succeed.
  */
-SubmitStatus queue_submit_checked(Queue                     q,
+GpuStatus queue_submit_checked(Queue                     q,
                                   Span<const CommandBuffer> command_buffers,
                                   Span<const SemaphoreInfo> wait_semaphores   = {},
                                   Span<const SemaphoreInfo> signal_semaphores = {});
@@ -1282,6 +1288,9 @@ void queue_on_submitted_work_completed(Queue q, Function<void>&& fn);
  * @param q
  */
 void queue_process_events(Queue q);
+
+/// Process ready callbacks and report completion query failures.
+GpuStatus queue_process_events_checked(Queue q);
 
 /// @}
 
